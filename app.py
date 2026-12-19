@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import math
 import os
+import smtplib
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -237,7 +238,7 @@ def test_alert(alert_id):
     )
     try:
         send_email_alert(subject, body, smtp_cfg, alert["email_to"])
-    except (OSError, ValueError):
+    except (OSError, smtplib.SMTPException, ValueError):
         app.logger.warning("Alert test failed for alert %s", alert_id)
         flash("Could not send the test email. Check the mail configuration.", "error")
     else:

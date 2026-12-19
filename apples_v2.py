@@ -285,8 +285,13 @@ def qualifies_for_alert(row):
             if any(float(value.replace(",", "")) > 0
                    for value in re.findall(r"\$\s*([\d,]+(?:\.\d+)?)", detail)):
                 return False
-            if not re.search(r"\$\s*0\b|\b(?:no|without (?:a|any))\s+(?:\w+\s+){0,4}(?:fees?|penalt(?:y|ies))\b|\bwaiv(?:e[ds]?|er)\b",
-                             detail, re.IGNORECASE):
+            if not re.search(
+                r"\$\s*0(?:\.0+)?(?![.\d])"
+                r"|\b(?:no|zero|without\s+(?:a|any))\s+(?:(?!other\b)\w+\s+){0,4}(?:fees?|penalt(?:y|ies)|charges?)\b"
+                r"|\bwaiv(?:e[ds]?|er)\b",
+                detail,
+                re.IGNORECASE,
+            ):
                 return False
     return True
 

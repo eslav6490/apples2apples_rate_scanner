@@ -24,17 +24,28 @@ def listing(unit, rows):
     ) + "</tbody></table>"
 
 
-GAS = listing("Ccf", [
-    ("Bundled " + dialog("Offer Details", "Only available to new customers who bundle gas & electric."),
-     ".3090", "Fixed", "12 mo", "$0", "$0", "No", "Yes"),
-    ("Real " + dialog("Offer Details", "New online customers. Rewards are available."),
-     ".4190", "Fixed", "12 mo", "$0", "$0", "No", "No"),
-    ("Conflict", ".3990", "Fixed", "12 mo", "$0 " + dialog("details", "You may owe a $100 fee."),
-     "$0", "No", "No"),
-    ("Teaser", ".2950", "Variable", "1 mo", "$0", "$0", "Yes", "No"),
-    ("Flat", "0.0000", "Fixed", "12 mo", "$0", "$45", "No", "No"),
-    ("Conditional zero", ".2190", "Fixed", "12 mo", "$0 details", "$0", "No", "No"),
-])
+GAS = (
+    "<p>Duke's SSO rate is $1.061 per ccf - Effective December 1, 2026 through January 3, 2027.</p>"
+    "<p>Duke's SSO rate was $1.0248 per ccf - Effective November 2, 2026 through November 30, 2026.</p>"
+    + listing("Ccf", [
+        ("Bundled " + dialog("Offer Details", "Only available to new customers who bundle gas & electric."),
+         ".3090", "Fixed", "6 mo", "$0", "$0", "No", "Yes"),
+        ("Real " + dialog("Offer Details", "New online customers. Rewards are available."),
+         ".4190", "Fixed", "12 mo", "$0", "$0", "No", "No"),
+        ("Standalone 9mo " + dialog("Offer Details", "Fixed Price 9-month initial term. Only available to new customers."),
+         ".3490", "Fixed", "9 mo", "$0", "$0", "No", "Yes"),
+        ("Conflict", ".3990", "Fixed", "12 mo", "$0 " + dialog("details", "You may owe a $100 fee."),
+         "$0", "No", "No"),
+        ("Ambiguous ETF", ".6890", "Fixed", "12 mo",
+         "$0 " + dialog("details", "An early termination fee allows us to secure this low rate for you for the full length of the term. No other fees apply!"),
+         "$0", "No", "No"),
+        ("Zero ETF", ".4290", "Fixed", "12 mo", "$0 " + dialog("details", "No cancelation fees!"),
+         "$0", "No", "No"),
+        ("Teaser", ".2950", "Variable", "1 mo", "$0", "$0", "Yes", "No"),
+        ("Flat", "0.0000", "Fixed", "12 mo", "$0", "$45", "No", "No"),
+        ("Conditional zero", ".2190", "Fixed", "12 mo", "$0 details", "$0", "No", "No"),
+    ])
+)
 ELECTRIC = listing("kWh", [("Utility", ".0940", "Fixed", "12 mo", "$0", "$0", "No", "No")])
 
 
@@ -42,11 +53,15 @@ def test_accepts_gas_units_and_checks_disclosures():
     with pytest.raises(RuntimeError):
         extract_rows(ELECTRIC, commodity="gas")
     rows = extract_rows(GAS, commodity="gas", exclude_required_bundles=True, with_details=True)
+    assert all("sso" not in row["supplier"].lower() and "1.061" not in str(row["price_dollars_per_kwh"]) for row in rows)
     qualified = [row for row in rows if qualifies_for_alert(row)]
-    assert len(qualified) == 1
-    assert qualified[0]["supplier"].startswith("Real")
+    suppliers = [row["supplier"].split(" Offer Details")[0] for row in qualified]
+    assert suppliers == ["Real", "Standalone 9mo", "Zero ETF"]
+    assert all(name not in suppliers for name in ("Bundled", "Conflict", "Ambiguous ETF", "Teaser", "Flat", "Conditional zero"))
     assert qualified[0]["price_dollars_per_kwh"] == .419
     assert "New online customers" in qualified[0]["eligibility"]
+    assert qualified[1]["price_dollars_per_kwh"] == .349
+    assert qualified[1]["term_months"] == 9
 
 
 def seed_old_database(path):
@@ -76,13 +91,16 @@ def test_scan_both_migrates_alerts_sends_right_units_and_writes_csv(monkeypatch,
     assert "/kWh" in send.call_args_list[0].args[2]
     assert "/Ccf" in send.call_args_list[1].args[2]
     assert all("Bundled" not in call.args[2] for call in send.call_args_list)
+    assert all("Ambiguous ETF" not in call.args[2] for call in send.call_args_list)
     assert [call.args[3] for call in postgres.call_args_list] == ["electricity", "gas"]
     with electric.open() as file:
         assert next(csv.DictReader(file))["price_dollars_per_kwh"] == "0.094"
     with gas.open() as file:
-        assert next(csv.DictReader(file))["price_dollars_per_ccf"] == "0.419"
+        assert next(csv.DictReader(file))["price_dollars_per_ccf"] == "0.349"
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT alert_id,price FROM alert_history ORDER BY alert_id").fetchall() == [(1, .094), (2, .419)]
+        assert db.execute("SELECT alert_id,price FROM alert_history ORDER BY alert_id").fetchall() == [
+            (1, .094), (2, .419)
+        ]
 
 
 def test_failed_gas_scan_preserves_electric_and_no_stale_alert(monkeypatch, tmp_path):

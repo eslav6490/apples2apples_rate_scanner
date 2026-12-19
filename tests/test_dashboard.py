@@ -2,6 +2,7 @@
 import gc
 import importlib
 import os
+import smtplib
 import sqlite3
 import tempfile
 import unittest
@@ -142,6 +143,54 @@ class DashboardTests(unittest.TestCase):
         }, follow_redirects=True)
         self.assertIn("Enter a positive rate threshold.", response.get_data(as_text=True))
         self.assertNotIn("Bad alert", self.landing("gas"))
+
+    def test_stale_scan_status(self):
+        stale_time = (datetime.now() - timedelta(hours=37)).isoformat(sep=" ")
+        record_market(self.db, "electricity", stale_time, "success", [
+            self.offer("Steady Power", 0.095, 12),
+        ])
+        page = self.landing("electricity")
+        self.assertIn("Data may be stale", page)
+        self.assertIn("Offers from the last successful scan.", page)
+        self.assertIn("Steady Power", page)
+
+    def test_electricity_savings_and_contract_edit_clears_usage(self):
+        now = datetime.now().isoformat(sep=" ")
+        record_market(self.db, "electricity", now, "success", [
+            self.offer("Six Month", 0.0900, 6),
+            self.offer("Twelve Month", 0.0950, 12),
+        ])
+        end_date = (date.today() + timedelta(days=120)).isoformat()
+        response = self.client.post("/contracts/electricity", data={
+            "supplier": "Current Electric", "rate": "0.1100", "annual_usage": "12000",
+            "end_date": end_date, "email_to": "test@example.com", "lead_days": "60",
+        })
+        self.assertEqual(response.status_code, 302)
+        page = self.landing("electricity")
+        self.assertIn("Current Electric", page)
+        self.assertIn("+$180.00", page)
+        self.assertIn("+$120.00", page)
+
+        new_end = (date.today() + timedelta(days=200)).isoformat()
+        response = self.client.post("/contracts/electricity", data={
+            "supplier": "Edited Electric", "rate": "0.1050", "annual_usage": "",
+            "end_date": new_end, "email_to": "edited@example.com", "lead_days": "45",
+        })
+        self.assertEqual(response.status_code, 302)
+        updated = self.landing("electricity")
+        self.assertIn("Edited Electric", updated)
+        self.assertIn(new_end, updated)
+        self.assertIn("edited@example.com", updated)
+        self.assertIn('value="45"', updated)
+        self.assertNotIn("Savings<br>estimate", updated)
+
+    def test_test_alert_handles_smtp_exception(self):
+        gas_id = self.create_alert("gas", "SMTP failure rule")
+        with patch.object(self.dashboard, "get_smtp_config", return_value={"host": "smtp.test", "from": "saved@test.com"}), \
+             patch.object(self.dashboard, "send_email_alert", side_effect=smtplib.SMTPAuthenticationError(535, b"bad auth")):
+            response = self.client.post(f"/alerts/{gas_id}/test", follow_redirects=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Could not send the test email. Check the mail configuration.", response.get_data(as_text=True))
 
 
 if __name__ == "__main__":
