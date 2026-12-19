@@ -1,108 +1,48 @@
-# apples2apples_rate_scanner
+# Apples to Apples rate scanner
 
-Scrapes the Ohio Apples to Apples page, filters to fixed-rate offers with $0 monthly fee and $0 early termination fee, and stores:
-- the overall cheapest qualifying offer per run
-- the cheapest qualifying offer per term length
+Track Duke Energy Ohio residential electricity and natural gas offers. Electricity uses dollars per kilowatt-hour (kWh). Natural gas uses dollars per hundred cubic feet (Ccf).
 
-Data can be written to PostgreSQL and/or CSV.
+The dashboard shows the lowest eligible standalone offer for each contract length, scan status, and a rate-history chart. Alerts are per fuel and support term filters such as `12+` and `9-18`. Enter your current supply rate and annual usage for savings estimates, and set an expiration date and recipient for a renewal reminder. The default reminder lead time is 60 days.
 
-## Requirements
-- Python 3.11+
-- PostgreSQL (optional but recommended)
+The scanner reads the chart and its offer details. The dashboard and alerts omit required bundles, introductory rates, variable plans, and plans with fees or unclear fee details. Confirm the provider's contract summary before enrolling.
 
 ## Setup
-```bash
+
+Requires Python 3.11 or newer. SQLite stores alerts, contracts, and dashboard data. PostgreSQL is optional for rate exports.
+
+```sh
 python3 -m venv venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install requests beautifulsoup4 lxml psycopg2-binary flask
-```
-
-## Database
-Create the table:
-```bash
-psql -d apples_db -f schema.sql
-```
-
-Set connection environment variables:
-```bash
-export PGHOST=127.0.0.1
-export PGPORT=5432
-export PGDATABASE=apples_db
-export PGUSER=apples_app
-export PGPASSWORD='your_password'
-```
-
-You can also use `APPLES_DB_DSN` instead of the individual `PG*` variables.
-
-## Run
-```bash
-./venv/bin/python apples_v2.py
-```
-
-Disable CSV output (DB only):
-```bash
-./venv/bin/python apples_v2.py --no-csv
-```
-
-By default CSV is written to `apples_to_apples_snapshot_v2.csv`.
-
-## Alerts web app
-Configure alert thresholds and view alert history locally.
-
-Start the app:
-```bash
+venv/bin/pip install -r requirements.txt
 cp .env.example .env
-export ALERTS_DB=alerts.db
-./venv/bin/python app.py
 ```
 
-Open `http://127.0.0.1:5000` to add alerts and review history.
+Set `ALERTS_DB` to a persistent SQLite file. Configure `ALERT_SMTP_*` in the environment or the working directory's `.env`. Gmail uses STARTTLS on port 587. Protect the file containing its app password.
 
-## Alerts from the scraper
-Use the alerts database to trigger alerts and record history:
-```bash
-cp .env.example .env
-export ALERTS_DB=alerts.db
-export ALERT_SMTP_HOST=smtp.example.com
-export ALERT_SMTP_PORT=587
-export ALERT_SMTP_USER=you@example.com
-export ALERT_SMTP_PASS=your_password
-export ALERT_SMTP_FROM=you@example.com
-./venv/bin/python apples_v2.py --alerts-db alerts.db
+For PostgreSQL, apply `schema.sql` as a role authorized to create tables. Set `APPLES_DB_DSN` or the `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` environment variables. The scanner needs INSERT on both tables and USAGE on their ID sequences. The original `offers` table and electric CSV columns remain compatible with existing reports. `gas_offers` and the gas CSV use `price_dollars_per_ccf`.
+
+## Schedule scans
+
+```sh
+venv/bin/python apples_v2.py --commodity all --renewal-reminders
 ```
 
-Term qualifiers (optional) for alerts:
-- `12+` (12 months or longer)
-- `12-24` (between 12 and 24 months)
-- `3` or `3 months exactly`
-- `>=6` or `<=24`
+Use `--commodity electricity` or `--commodity gas` for one fuel. The default is electricity. Use `--csv` and `--gas-csv` to override export paths, or `--no-csv` to export only to PostgreSQL. With `ALERTS_DB` set, both modes still record dashboard history. A failed source is recorded without stopping the other fuel.
 
-Test alert emails:
-```bash
-cp .env.example .env
-export ALERT_SMTP_HOST=smtp.example.com
-export ALERT_SMTP_PORT=587
-export ALERT_SMTP_USER=you@example.com
-export ALERT_SMTP_PASS=your_password
-export ALERT_SMTP_FROM=you@example.com
-export ALERT_SMTP_STARTTLS=1
-```
-Then click the “Test” button next to an alert in the web app.
+Existing SQLite rules migrate to electric alerts and retain their history. To import pre-upgrade PostgreSQL electric snapshots, use a read-capable database connection and the actual cutoff at which standalone chart observations began.
 
-## Selection types
-Rows are tagged as:
-- `overall`: cheapest qualifying offer across all terms
-- `term_best`: cheapest qualifying offer for each term length
-
-## Cron example
-```cron
-PGHOST=127.0.0.1
-PGPORT=5432
-PGDATABASE=apples_db
-PGUSER=apples_app
-PGPASSWORD=...     # or use ~/.pgpass
-5 2 * * * /path/to/venv/bin/python /path/to/apples_v2.py --insecure --no-csv >> /var/log/apples_v2/daily.log 2>&1
+```sh
+venv/bin/python import_electric_history.py --db alerts.db --before "2026-12-19T14:00:00"
 ```
 
-## PowerBI
-Use the PostgreSQL connector. If you see an SSL certificate error, set SSL Mode to `Disable` in Advanced options.
+The chart labels the legacy electric series because old snapshots could include bundled offers. Gas history builds from actual observations.
+
+## Dashboard
+
+For local development, run `venv/bin/python app.py` and visit `http://127.0.0.1:5000`. For an authenticated LAN deployment, run `dashboard_wsgi:app` with Gunicorn and TLS. Set `DASHBOARD_HOST` to the exact browser host and port, `DASHBOARD_LAN` to the client subnet, `DASHBOARD_PASSWORD_HASH` to the Werkzeug password hash for the admin account, and `FLASK_SECRET_KEY` to a stable secret. Keep credentials and TLS keys outside Git.
+
+## Tests
+
+```sh
+venv/bin/pip install pytest
+venv/bin/python -m pytest -q
+```

@@ -1,286 +1,307 @@
 #!/usr/bin/env python3
+import math
 import os
 import sqlite3
-import smtplib
-from datetime import datetime
-from email.message import EmailMessage
+from contextlib import closing
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from email.headerregistry import Address
+from urllib.parse import urlsplit
 
-def load_dotenv(path: str = ".env") -> None:
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = val
+from flask import Flask, abort, flash, redirect, render_template, request, url_for
 
+from apples_v2 import ensure_alerts_schema, load_dotenv, parse_term_expression
+from apples_v2 import send_email_alert as send_smtp_email
+from contracts import get_contract, save_contract
+from market import read_market
 
 load_dotenv()
 
-from flask import Flask, render_template, request, redirect, url_for, flash
-
-APP_SECRET = os.environ.get("FLASK_SECRET_KEY", "dev")
-DB_PATH = os.environ.get("ALERTS_DB", "alerts.db")
-HOST = os.environ.get("HOST", "127.0.0.1")
-PORT = int(os.environ.get("PORT", "5000"))
-
+FUELS = {
+    "electricity": {"label": "Electricity", "unit": "$/kWh", "quantity": "kWh", "example": "0.0900"},
+    "gas": {"label": "Natural gas", "unit": "$/Ccf", "quantity": "Ccf", "example": "0.4000"},
+}
+CHART_RANGES = {30: "30 days", 90: "90 days", 365: "1 year", 0: "All time"}
 app = Flask(__name__)
-app.secret_key = APP_SECRET
-app.config["ALERTS_DB"] = DB_PATH
+app.config.update(
+    SECRET_KEY=os.environ.get("FLASK_SECRET_KEY", "dev"),
+    ALERTS_DB=os.environ.get("ALERTS_DB", "alerts.db"),
+    SESSION_COOKIE_SAMESITE="Lax",
+)
+ensure_alerts_schema(app.config["ALERTS_DB"])
+
+
+def db_path():
+    return app.config["ALERTS_DB"]
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    connection = sqlite3.connect(db_path())
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
 
 
-def init_db():
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                threshold REAL NOT NULL,
-                email_to TEXT NOT NULL,
-                term_expr TEXT,
-                active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS alert_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                alert_id INTEGER NOT NULL,
-                triggered_at TEXT NOT NULL,
-                price REAL NOT NULL,
-                term_months INTEGER,
-                supplier TEXT,
-                message TEXT,
-                FOREIGN KEY(alert_id) REFERENCES alerts(id)
-            )
-            """
-        )
-        cur.execute("PRAGMA table_info(alerts)")
-        cols = {row[1] for row in cur.fetchall()}
-        if "term_expr" not in cols:
-            cur.execute("ALTER TABLE alerts ADD COLUMN term_expr TEXT")
-        conn.commit()
+def selected_fuel(value=None):
+    if value is None:
+        value = request.args.get("commodity", "electricity")
+    if value not in FUELS:
+        abort(404)
+    return value
 
 
-init_db()
+def dashboard_url(commodity, section=None):
+    return url_for("index", commodity=commodity, _anchor=section)
+
+
+def valid_email(value):
+    if not 0 < len(value) <= 254 or any(char.isspace() for char in value):
+        return False
+    try:
+        address = Address(addr_spec=value)
+    except (TypeError, ValueError):
+        return False
+    return bool(address.username and address.domain)
+
+
+def safe_link(value):
+    if not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    return value if parsed.scheme in {"http", "https"} and parsed.netloc else None
+
+
+def display_savings(offer, contract):
+    if not contract or contract["annual_usage"] is None:
+        return None
+    try:
+        rate = Decimal(str(contract["rate"]))
+        future_rate = Decimal(str(offer["price"]))
+        annual_usage = Decimal(str(contract["annual_usage"]))
+        term = min(int(offer["term_months"]), 12)
+        return (rate - future_rate) * annual_usage * term / 12
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def scan_state(scan):
+    if not scan:
+        return "waiting"
+    if str(scan["status"]).lower() not in {"success", "ok", "complete"}:
+        return "attention"
+    try:
+        observed = datetime.fromisoformat(scan["observed_at"])
+    except (TypeError, ValueError):
+        return "attention"
+    if datetime.now(observed.tzinfo) - observed > timedelta(hours=36):
+        return "stale"
+    return "current"
 
 
 @app.get("/")
 def index():
-    with get_db() as conn:
-        alerts = conn.execute(
-            "SELECT id, name, threshold, email_to, term_expr, active, created_at FROM alerts ORDER BY id DESC"
+    commodity = selected_fuel()
+    days = request.args.get("days", default=90, type=int)
+    if days not in CHART_RANGES:
+        days = 90
+    term_months = request.args.get("term", type=int)
+    if term_months is not None and not 1 <= term_months <= 120:
+        term_months = None
+    market = read_market(db_path(), commodity, days=days, term_months=term_months)
+    contract = get_contract(db_path(), commodity)
+    offers = [
+        dict(offer, details_url=safe_link(offer.get("details_url")), savings=display_savings(offer, contract))
+        for offer in market["offers"]
+    ]
+    with closing(get_db()) as connection:
+        alerts = connection.execute(
+            """SELECT id, name, threshold, email_to, term_expr, active, created_at
+               FROM alerts WHERE commodity = ? ORDER BY id DESC""",
+            (commodity,),
         ).fetchall()
-    return render_template("index.html", alerts=alerts)
+    return render_template(
+        "index.html", commodity=commodity, fuel=FUELS[commodity], fuels=FUELS, contract=contract,
+        alerts=alerts, offers=offers, scan=market["latest_scan"], status=scan_state(market["latest_scan"]),
+        source_url=safe_link(market["source_url"]), chart=market["history"], terms=market["terms"],
+        latest_success_at=market.get("latest_success_at"),
+        days=days, chart_ranges=CHART_RANGES, term_months=term_months,
+        default_recipient=os.environ.get("ALERT_SMTP_FROM", ""),
+    )
 
-def get_smtp_config() -> dict:
-    host = os.environ.get("ALERT_SMTP_HOST")
-    port = int(os.environ.get("ALERT_SMTP_PORT", "587"))
-    user = os.environ.get("ALERT_SMTP_USER")
-    password = os.environ.get("ALERT_SMTP_PASS")
-    mail_from = os.environ.get("ALERT_SMTP_FROM")
-    starttls_raw = os.environ.get("ALERT_SMTP_STARTTLS", "1").strip().lower()
-    starttls = starttls_raw not in {"0", "false", "no"}
+
+def get_smtp_config():
     return {
-        "host": host,
-        "port": port,
-        "user": user,
-        "password": password,
-        "from": mail_from,
-        "starttls": starttls,
+        "host": os.environ.get("ALERT_SMTP_HOST"),
+        "port": int(os.environ.get("ALERT_SMTP_PORT", "587")),
+        "user": os.environ.get("ALERT_SMTP_USER"),
+        "password": os.environ.get("ALERT_SMTP_PASS"),
+        "from": os.environ.get("ALERT_SMTP_FROM"),
+        "starttls": os.environ.get("ALERT_SMTP_STARTTLS", "1").lower() not in {"0", "false", "no"},
     }
 
-def send_email_alert(subject: str, body: str, smtp_cfg: dict, mail_to: str) -> None:
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = smtp_cfg["from"]
-    msg["To"] = mail_to
-    msg.set_content(body)
-    with smtplib.SMTP(smtp_cfg["host"], smtp_cfg["port"], timeout=20) as server:
-        if smtp_cfg["starttls"]:
-            server.starttls()
-        if smtp_cfg["user"] and smtp_cfg["password"]:
-            server.login(smtp_cfg["user"], smtp_cfg["password"])
-        server.send_message(msg)
 
-def parse_term_expression(expr: str) -> tuple[float | None, float | None]:
-    expr = (expr or "").strip().lower()
-    if not expr:
-        return None, None
+def send_email_alert(subject, body, smtp_cfg, mail_to):
+    send_smtp_email(
+        subject=subject, body=body, smtp_host=smtp_cfg["host"], smtp_port=smtp_cfg["port"],
+        smtp_user=smtp_cfg["user"], smtp_pass=smtp_cfg["password"], smtp_from=smtp_cfg["from"],
+        smtp_to=mail_to, starttls=smtp_cfg["starttls"],
+    )
 
-    cleaned = expr.replace("months", "").replace("month", "").replace("mos", "").replace("mo", "")
-    cleaned = cleaned.replace("to", "-")
-    cleaned = cleaned.replace(" ", "")
 
-    if cleaned.startswith((">=", "<=", ">", "<")):
-        op = cleaned[:2] if cleaned[:2] in {">=", "<="} else cleaned[:1]
-        val_str = cleaned[len(op):]
-        val = float(val_str)
-        if op == ">=":
-            return val, None
-        if op == ">":
-            return val + 1e-9, None
-        if op == "<=":
-            return None, val
-        if op == "<":
-            return None, val - 1e-9
-
-    if cleaned.endswith("+"):
-        val = float(cleaned[:-1])
-        return val, None
-
-    if "-" in cleaned:
-        lo, hi = cleaned.split("-", 1)
-        return float(lo), float(hi)
-
-    if cleaned.startswith(("=", "==")):
-        val = float(cleaned.lstrip("="))
-        return val, val
-
-    if "exact" in expr:
-        val = float(cleaned.replace("exactly", "").replace("exact", ""))
-        return val, val
-
-    val = float(cleaned)
-    return val, val
+def alert_fields():
+    name = request.form.get("name", "").strip()
+    recipient = request.form.get("email_to", "").strip()
+    term_expr = request.form.get("term_expr", "").strip()
+    if not name or len(name) > 100 or not name.isprintable() or not valid_email(recipient):
+        raise ValueError("Enter a name and a valid email address.")
+    try:
+        threshold = float(request.form.get("threshold", ""))
+    except ValueError:
+        raise ValueError("Enter a positive rate threshold.") from None
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError("Enter a positive rate threshold.")
+    try:
+        minimum, maximum = parse_term_expression(term_expr)
+        if any(bound is not None and not math.isfinite(bound) for bound in (minimum, maximum)):
+            raise ValueError
+        if minimum is not None and maximum is not None and maximum < minimum:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Enter a valid term, such as 12+, 12-24, or 3.") from None
+    active = int(request.form.get("active") == "on")
+    return name, threshold, recipient, term_expr or None, active
 
 
 @app.post("/alerts")
 def create_alert():
-    name = (request.form.get("name") or "").strip()
-    threshold_raw = (request.form.get("threshold") or "").strip()
-    email_to = (request.form.get("email_to") or "").strip()
-    term_expr = (request.form.get("term_expr") or "").strip()
-    active = 1 if request.form.get("active") == "on" else 0
-
-    if not name or not threshold_raw or not email_to:
-        flash("Name, threshold, and email are required.", "error")
-        return redirect(url_for("index"))
-
+    commodity = selected_fuel(request.form.get("commodity", "electricity"))
     try:
-        threshold = float(threshold_raw)
-    except ValueError:
-        flash("Threshold must be a number.", "error")
-        return redirect(url_for("index"))
-
-    if term_expr:
-        try:
-            parse_term_expression(term_expr)
-        except Exception:
-            flash("Term qualifier is invalid. Examples: 12+, 12-24, 3, >=6.", "error")
-            return redirect(url_for("index"))
-
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO alerts (name, threshold, email_to, term_expr, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (name, threshold, email_to, term_expr or None, active, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        fields = alert_fields()
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(dashboard_url(commodity, "alerts"))
+    with closing(get_db()) as connection, connection:
+        connection.execute(
+            """INSERT INTO alerts (name, threshold, email_to, term_expr, active, created_at, commodity)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (*fields, datetime.now().isoformat(sep=" ", timespec="seconds"), commodity),
         )
-        conn.commit()
-
     flash("Alert created.", "success")
-    return redirect(url_for("index"))
+    return redirect(dashboard_url(commodity, "alerts"))
+
+
+def get_alert(connection, alert_id):
+    return connection.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+
+
+@app.post("/alerts/<int:alert_id>/edit")
+def edit_alert(alert_id):
+    with closing(get_db()) as connection, connection:
+        alert = get_alert(connection, alert_id)
+        if alert is None:
+            abort(404)
+        try:
+            fields = alert_fields()
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            connection.execute(
+                """UPDATE alerts SET name=?, threshold=?, email_to=?, term_expr=?, active=?
+                   WHERE id=?""",
+                (*fields, alert_id),
+            )
+            flash("Alert updated.", "success")
+    return redirect(dashboard_url(alert["commodity"], "alerts"))
+
 
 @app.post("/alerts/<int:alert_id>/test")
-def test_alert(alert_id: int):
+def test_alert(alert_id):
+    with closing(get_db()) as connection:
+        alert = get_alert(connection, alert_id)
+    if alert is None:
+        abort(404)
+    fuel = FUELS[alert["commodity"]]
     smtp_cfg = get_smtp_config()
     if not smtp_cfg["host"] or not smtp_cfg["from"]:
-        flash("SMTP is not configured. Set ALERT_SMTP_HOST and ALERT_SMTP_FROM.", "error")
-        return redirect(url_for("index"))
-
-    with get_db() as conn:
-        alert = conn.execute(
-            "SELECT id, name, threshold, email_to, term_expr FROM alerts WHERE id = ?",
-            (alert_id,),
-        ).fetchone()
-    if not alert:
-        flash("Alert not found.", "error")
-        return redirect(url_for("index"))
-
-    subject = f"Test alert: {alert['name']}"
-    term_note = alert["term_expr"] or "Any term"
+        flash("Configure email delivery before sending a test message.", "error")
+        return redirect(dashboard_url(alert["commodity"], "alerts"))
+    subject = f"Test alert: {fuel['label']} • {alert['name']}"
     body = (
         "This is a test alert from Apples to Apples.\n"
-        f"Alert: {alert['name']}\n"
-        f"Threshold: ${alert['threshold']:.4f}/kWh\n"
-        f"Term qualifier: {term_note}\n"
+        f"Fuel: {fuel['label']}\n"
+        f"Threshold: ${alert['threshold']:.4f}/{fuel['quantity']}\n"
+        f"Term: {alert['term_expr'] or 'Any term'}\n"
     )
     try:
         send_email_alert(subject, body, smtp_cfg, alert["email_to"])
-        flash(f"Test alert sent to {alert['email_to']}.", "success")
-    except Exception as exc:
-        flash(f"Failed to send test alert: {exc}", "error")
-    return redirect(url_for("index"))
+    except (OSError, ValueError):
+        app.logger.warning("Alert test failed for alert %s", alert_id)
+        flash("Could not send the test email. Check the mail configuration.", "error")
+    else:
+        flash("Test email sent.", "success")
+    return redirect(dashboard_url(alert["commodity"], "alerts"))
 
 
 @app.post("/alerts/<int:alert_id>/toggle")
-def toggle_alert(alert_id: int):
-    with get_db() as conn:
-        cur = conn.execute("SELECT active FROM alerts WHERE id = ?", (alert_id,))
-        row = cur.fetchone()
-        if not row:
-            flash("Alert not found.", "error")
-            return redirect(url_for("index"))
-        new_val = 0 if row["active"] else 1
-        conn.execute("UPDATE alerts SET active = ? WHERE id = ?", (new_val, alert_id))
-        conn.commit()
+def toggle_alert(alert_id):
+    with closing(get_db()) as connection, connection:
+        alert = get_alert(connection, alert_id)
+        if alert is None:
+            abort(404)
+        connection.execute("UPDATE alerts SET active = NOT active WHERE id = ?", (alert_id,))
     flash("Alert updated.", "success")
-    return redirect(url_for("index"))
+    return redirect(dashboard_url(alert["commodity"], "alerts"))
 
 
 @app.post("/alerts/<int:alert_id>/delete")
-def delete_alert(alert_id: int):
-    with get_db() as conn:
-        conn.execute("DELETE FROM alerts WHERE id = ?", (alert_id,))
-        conn.execute("DELETE FROM alert_history WHERE alert_id = ?", (alert_id,))
-        conn.commit()
+def delete_alert(alert_id):
+    with closing(get_db()) as connection, connection:
+        alert = get_alert(connection, alert_id)
+        if alert is None:
+            abort(404)
+        connection.execute("DELETE FROM alert_history WHERE alert_id = ?", (alert_id,))
+        connection.execute("DELETE FROM alerts WHERE id = ?", (alert_id,))
     flash("Alert deleted.", "success")
-    return redirect(url_for("index"))
+    return redirect(dashboard_url(alert["commodity"], "alerts"))
+
+
+@app.post("/contracts/<commodity>")
+def put_contract(commodity):
+    commodity = selected_fuel(commodity)
+    fields = {name: request.form.get(name, "").strip() for name in
+              ("supplier", "rate", "annual_usage", "end_date", "email_to", "lead_days")}
+    try:
+        save_contract(db_path(), commodity, **fields)
+    except ValueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("Contract saved.", "success")
+    return redirect(dashboard_url(commodity, "contract"))
 
 
 @app.get("/history")
 def history():
-    alert_id = request.args.get("alert_id")
-    params = []
-    where = ""
-    if alert_id:
-        where = "WHERE h.alert_id = ?"
-        params.append(alert_id)
-    with get_db() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT h.id, h.alert_id, h.triggered_at, h.price, h.term_months, h.supplier, h.message,
-                   a.name, a.email_to
-            FROM alert_history h
-            JOIN alerts a ON a.id = h.alert_id
-            {where}
-            ORDER BY h.triggered_at DESC
-            LIMIT 200
-            """,
-            params,
+    commodity = selected_fuel()
+    alert_id = request.args.get("alert_id", type=int)
+    with closing(get_db()) as connection:
+        rows = connection.execute(
+            """SELECT h.triggered_at, h.price, h.term_months, h.supplier, h.message, a.name
+               FROM alert_history h JOIN alerts a ON a.id = h.alert_id
+               WHERE a.commodity = ? AND (? IS NULL OR h.alert_id = ?)
+               ORDER BY h.triggered_at DESC, h.id DESC LIMIT 200""",
+            (commodity, alert_id, alert_id),
         ).fetchall()
-        alerts = conn.execute(
-            "SELECT id, name FROM alerts ORDER BY name"
+        alerts = connection.execute(
+            "SELECT id, name FROM alerts WHERE commodity = ? ORDER BY name", (commodity,),
         ).fetchall()
-    return render_template("history.html", rows=rows, alerts=alerts, selected_alert_id=alert_id)
+    return render_template(
+        "history.html", rows=rows, alerts=alerts, selected_alert_id=alert_id,
+        commodity=commodity, fuel=FUELS[commodity], fuels=FUELS,
+    )
 
 
 if __name__ == "__main__":
-    app.run(host=HOST, port=PORT, debug=True)
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")))

@@ -1,78 +1,201 @@
 {% extends "base.html" %}
+{% from "alert_fields.html" import alert_fields with context %}
 {% block content %}
-  <div class="panel">
-    <h2>Create alert</h2>
-    <form method="post" action="{{ url_for('create_alert') }}">
-      <div class="grid">
-        <div>
-          <label for="name">Name</label>
-          <input id="name" name="name" type="text" placeholder="Cheapest any-term below 6.5 cents" required />
-        </div>
-        <div>
-          <label for="threshold">Threshold ($/kWh)</label>
-          <input id="threshold" name="threshold" type="number" step="0.0001" min="0" placeholder="0.0650" required />
-        </div>
-        <div>
-          <label for="email_to">Email</label>
-          <input id="email_to" name="email_to" type="email" placeholder="you@example.com" required />
-        </div>
-        <div>
-          <label for="term_expr">Term qualifier (optional)</label>
-          <input id="term_expr" name="term_expr" type="text" placeholder="12+, 12-24, 3, >=6" />
-          <div class="muted">Examples: 12+ months, 12-24 months, 3 months exactly.</div>
-        </div>
-        <div>
-          <label for="active">Active</label>
-          <input id="active" name="active" type="checkbox" checked />
-        </div>
-      </div>
-      <div class="actions">
-        <button class="btn-primary" type="submit">Save alert</button>
-      </div>
-    </form>
+  <section class="overview">
+    <div>
+      <p class="eyebrow">Duke Energy Ohio · Residential</p>
+      <h1>{{ fuel.label }} rates</h1>
+    </div>
+    {% if source_url %}<a class="source-link" href="{{ source_url }}" target="_blank" rel="noopener noreferrer">Ohio offer listing <span aria-hidden="true">↗</span></a>{% endif %}
+  </section>
+
+  <div class="summary-grid">
+    <section class="summary focus">
+      <h2>Lowest qualifying offer</h2>
+      {% if offers %}
+        {% set winner = offers|min(attribute="price") %}
+        <p class="rate"><span>{{ "%.4f"|format(winner.price) }}</span> {{ fuel.unit }}</p>
+        <p class="summary-note">{{ winner.supplier }} · {{ winner.term_months }} mo</p>
+      {% else %}
+        <p class="summary-value">No offer data</p>
+        <p class="summary-note">Qualifying offers appear here after a successful scan.</p>
+      {% endif %}
+    </section>
+    <section class="summary">
+      <h2>Your supply rate</h2>
+      {% if contract %}
+        <p class="rate"><span>{{ "%.4f"|format(contract.rate|float) }}</span> {{ fuel.unit }}</p>
+        <p class="summary-note">{{ contract.supplier }} · Ends {{ contract.end_date }}</p>
+      {% else %}
+        <p class="summary-value">Add your contract</p>
+        <a class="quiet-link" href="#contract">Compare offers with what you pay</a>
+      {% endif %}
+    </section>
+    <section class="summary">
+      <h2>Market scan</h2>
+      <p class="summary-value {{ status }}">
+        {{ {'current':'Up to date', 'waiting':'Awaiting first scan', 'stale':'Data may be stale', 'attention':'Scan needs attention'}[status] }}
+      </p>
+      {% if scan %}
+        <p class="summary-note">{{ scan.observed_at.replace("T", " ")[:16] }}</p>
+        {% if scan.message and status != "current" %}<p class="summary-note">{{ scan.message }}</p>{% endif %}
+        {% if status == "attention" and latest_success_at %}<p class="summary-note">Last successful scan {{ latest_success_at.replace("T", " ")[:16] }}</p>{% endif %}
+      {% endif %}
+    </section>
   </div>
 
-  <div class="panel">
-    <h2>Saved alerts</h2>
-    {% if alerts %}
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Threshold</th>
-            <th>Email</th>
-            <th>Term</th>
-            <th>Status</th>
-            <th>Created</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for a in alerts %}
-            <tr>
-              <td>{{ a.name }}</td>
-              <td>${{ "%.4f"|format(a.threshold) }}/kWh</td>
-              <td>{{ a.email_to }}</td>
-              <td>{{ a.term_expr or "Any" }}</td>
-              <td>{{ "Active" if a.active else "Paused" }}</td>
-              <td>{{ a.created_at }}</td>
-              <td>
-                <form method="post" action="{{ url_for('toggle_alert', alert_id=a.id) }}" style="display:inline;">
-                  <button class="btn-outline" type="submit">{{ "Pause" if a.active else "Activate" }}</button>
-                </form>
-                <form method="post" action="{{ url_for('test_alert', alert_id=a.id) }}" style="display:inline;">
-                  <button class="btn-outline" type="submit">Test</button>
-                </form>
-                <form method="post" action="{{ url_for('delete_alert', alert_id=a.id) }}" style="display:inline;">
-                  <button class="btn-danger" type="submit">Delete</button>
-                </form>
-              </td>
-            </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    {% else %}
-      <p class="muted">No alerts yet.</p>
-    {% endif %}
+  <div class="market-grid">
+    <section class="panel trend" aria-labelledby="trend-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Price history</p>
+          <h2 id="trend-title">Rates over time</h2>
+        </div>
+        <form class="filters" method="get" action="{{ url_for('index') }}">
+          <input type="hidden" name="commodity" value="{{ commodity }}">
+          <label for="days"><span>Range</span>
+            <select id="days" name="days">
+              {% for value, label in chart_ranges.items() %}
+                <option value="{{ value }}" {% if days == value %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label for="term"><span>Term</span>
+            <select id="term" name="term">
+              <option value="">Best overall</option>
+              {% for term in terms %}
+                <option value="{{ term }}" {% if term_months == term %}selected{% endif %}>{{ term }} months</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button class="secondary filter-button">Apply</button>
+        </form>
+      </div>
+      {% if chart %}
+        <div class="chart-box">
+          <canvas id="rate-chart" aria-hidden="true"></canvas>
+          <script type="application/json" id="chart-data">{{ {"points": chart, "contract": contract.rate if contract else none, "unit": fuel.unit}|tojson }}</script>
+        </div>
+        <ul class="legend" aria-label="Chart legend">
+          <li><span class="swatch"></span> Standalone offer</li>
+          {% if chart|selectattr("legacy")|list %}<li><span class="swatch legacy"></span> Earlier snapshots may include bundles</li>{% endif %}
+          {% if contract %}<li><span class="swatch contract"></span> Your rate</li>{% endif %}
+        </ul>
+        <details class="chart-table">
+          <summary>View chart data</summary>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Historical rates">
+            <table>
+              <thead><tr><th scope="col">Observed</th><th scope="col">Price ({{ fuel.unit }})</th><th scope="col">Offer rules</th></tr></thead>
+              <tbody>
+              {% for point in chart|reverse %}
+                <tr><td>{{ point.observed_at.replace("T", " ")[:16] }}</td><td>{{ "%.4f"|format(point.price|float) }}</td><td>{{ "Earlier snapshot" if point.legacy else "Standalone" }}</td></tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      {% else %}
+        <p class="empty">No recorded rates for this time range and term.</p>
+      {% endif %}
+    </section>
+
+    <section class="panel offers" aria-labelledby="offers-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Fixed rate · No fees</p>
+          <h2 id="offers-title">Best by term</h2>
+        </div>
+      </div>
+      {% if offers %}
+        {% if status in ["attention", "stale"] %}<p class="caption">Offers from the last successful scan.</p>{% endif %}
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Best current offers">
+          <table>
+            <thead><tr><th scope="col">Supplier</th><th scope="col">Term</th><th scope="col">Price<br>({{ fuel.unit }})</th>{% if contract and contract.annual_usage %}<th scope="col">Savings<br>estimate</th>{% endif %}</tr></thead>
+            <tbody>
+            {% for offer in offers %}
+              <tr>
+                <td>
+                  {% if offer.details_url %}<a href="{{ offer.details_url }}" target="_blank" rel="noopener noreferrer">{{ offer.supplier }}</a>{% else %}{{ offer.supplier }}{% endif %}
+                  {% if offer.eligibility %}<span class="cell-note">{{ offer.eligibility }}</span>{% endif %}
+                </td>
+                <td class="numeric">{{ offer.term_months }} mo</td>
+                <td class="numeric price-cell">{{ "%.4f"|format(offer.price|float) }}</td>
+                {% if contract and contract.annual_usage %}
+                <td class="numeric">
+                  {% if offer.savings is none %}—{% elif offer.savings > 0 %}<span class="savings">+{{ "$%.2f"|format(offer.savings) }}</span>{% elif offer.savings < 0 %}<span class="loss">−{{ "$%.2f"|format(-offer.savings) }}</span>{% else %}$0.00{% endif %}
+                </td>
+                {% endif %}
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if contract and contract.annual_usage %}<p class="caption">Supply cost only. Estimates spread your annual usage evenly across months and cover the offer term, up to 12 months.</p>{% endif %}
+      {% else %}
+        <p class="empty">No qualifying offers are available from the latest successful scan.</p>
+      {% endif %}
+    </section>
+  </div>
+
+  <div class="management-grid">
+    <section class="panel" id="alerts">
+      <div class="section-heading">
+        <h2>Rate alerts</h2>
+        <a class="quiet-link" href="{{ url_for('history', commodity=commodity) }}">Alert history <span aria-hidden="true">↗</span></a>
+      </div>
+      {% if alerts %}
+        <ul class="alert-list">
+        {% for alert in alerts %}
+          <li>
+            <div class="alert-info">
+              <strong>{{ alert.name }}</strong>
+              <span class="badge {{ 'active' if alert.active else '' }}">{{ "Active" if alert.active else "Paused" }}</span>
+              <p>Below {{ "%.4f"|format(alert.threshold) }} {{ fuel.unit }} · {{ alert.term_expr or "Any term" }}</p>
+              <p>{{ alert.email_to }}</p>
+            </div>
+            <div class="row-actions">
+              <form method="post" action="{{ url_for('toggle_alert', alert_id=alert.id) }}"><button class="secondary">{{ "Pause" if alert.active else "Activate" }}</button></form>
+              <form method="post" action="{{ url_for('test_alert', alert_id=alert.id) }}"><button class="secondary">Test<span class="sr-only"> {{ alert.name }}</span></button></form>
+              <form method="post" action="{{ url_for('delete_alert', alert_id=alert.id) }}" data-confirm="Delete this alert and its history?"><button class="plain danger">Delete<span class="sr-only"> {{ alert.name }}</span></button></form>
+            </div>
+            <details class="alert-edit">
+              <summary>Edit alert<span class="sr-only"> {{ alert.name }}</span></summary>
+              <form method="post" action="{{ url_for('edit_alert', alert_id=alert.id) }}">
+                {{ alert_fields("edit-" ~ alert.id, alert) }}
+                <button class="primary">Save changes</button>
+              </form>
+            </details>
+          </li>
+        {% endfor %}
+        </ul>
+      {% else %}
+        <p class="empty">No {{ fuel.label|lower }} alerts yet.</p>
+      {% endif %}
+      <details class="alert-create" {% if not alerts %}open{% endif %}>
+        <summary>New alert</summary>
+        <form method="post" action="{{ url_for('create_alert') }}">
+          <input name="commodity" type="hidden" value="{{ commodity }}">
+          {{ alert_fields("new") }}
+          <button class="primary">Create alert</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="panel" id="contract">
+      <div class="section-heading"><h2>Your supply contract</h2></div>
+      <form method="post" action="{{ url_for('put_contract', commodity=commodity) }}">
+        <div class="form-grid">
+          <label>Supplier <input name="supplier" maxlength="100" value="{{ contract.supplier if contract else '' }}" required></label>
+          <label>Rate ({{ fuel.unit }}) <input name="rate" type="number" min="0.0001" step="0.0001" placeholder="{{ fuel.example }}" value="{{ contract.rate if contract else '' }}" required></label>
+          <label>Annual usage ({{ fuel.quantity }}) <span class="optional">Optional</span>
+            <input name="annual_usage" type="number" min="0.01" step="any" value="{{ contract.annual_usage if contract and contract.annual_usage is not none else '' }}">
+          </label>
+          <label>Contract end date <input name="end_date" type="date" value="{{ contract.end_date if contract else '' }}" required></label>
+          <label>Reminder email <input name="email_to" type="email" maxlength="254" value="{{ contract.email_to if contract else default_recipient }}" required></label>
+          <label>Remind me this many days before <input name="lead_days" type="number" min="0" max="365" value="{{ contract.lead_days if contract else 60 }}" required></label>
+        </div>
+        <button class="primary">{{ "Save changes" if contract else "Save contract" }}</button>
+      </form>
+    </section>
   </div>
 {% endblock %}
