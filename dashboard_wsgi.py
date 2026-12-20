@@ -1,4 +1,4 @@
-"""Authenticated HTTPS entry point for Gunicorn on the LAN."""
+"""LAN HTTPS entry point for Gunicorn."""
 
 from ipaddress import ip_address, ip_network
 import os
@@ -12,7 +12,8 @@ from app import app
 DASHBOARD_HOST = os.environ["DASHBOARD_HOST"]
 DASHBOARD_ORIGIN = f"https://{DASHBOARD_HOST}"
 HOME_LAN = ip_network(os.environ["DASHBOARD_LAN"])
-PASSWORD_HASH = os.environ["DASHBOARD_PASSWORD_HASH"]
+REQUIRE_LOGIN = os.environ.get("DASHBOARD_REQUIRE_LOGIN", "1") != "0"
+PASSWORD_HASH = os.environ["DASHBOARD_PASSWORD_HASH"] if REQUIRE_LOGIN else None
 app.config["SESSION_COOKIE_SECURE"] = True
 
 
@@ -22,6 +23,8 @@ def authorize_dashboard():
         abort(403)
     if request.method == "POST" and request.headers.get("Origin") != DASHBOARD_ORIGIN:
         abort(403)
+    if not REQUIRE_LOGIN:
+        return
     credentials = request.authorization
     if (
         credentials is None

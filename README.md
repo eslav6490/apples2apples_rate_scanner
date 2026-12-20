@@ -38,7 +38,7 @@ The chart labels the legacy electric series because old snapshots could include 
 
 ## Dashboard
 
-For local development, run `venv/bin/python app.py` and visit `http://127.0.0.1:5000`. For an authenticated LAN deployment, run `dashboard_wsgi:app` with Gunicorn and TLS. Set `DASHBOARD_HOST` to the exact browser host and port, `DASHBOARD_LAN` to the client subnet, `DASHBOARD_PASSWORD_HASH` to the Werkzeug password hash for the admin account, and `FLASK_SECRET_KEY` to a stable secret. Keep credentials and TLS keys outside Git.
+For local development, run `venv/bin/python app.py` and visit `http://127.0.0.1:5000`. For LAN deployment, run `dashboard_wsgi:app` with Gunicorn and TLS. Set `DASHBOARD_HOST` to the exact browser host and port, `DASHBOARD_LAN` to the client subnet, and `FLASK_SECRET_KEY` to a stable secret. Set `DASHBOARD_PASSWORD_HASH` to the Werkzeug password hash for the admin account, or set `DASHBOARD_REQUIRE_LOGIN=0` to let devices on the configured subnet use the dashboard without a login. Keep credentials and TLS keys outside Git.
 
 ## Tests
 
